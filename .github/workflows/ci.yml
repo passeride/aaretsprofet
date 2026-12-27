@@ -14,4 +14,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test
+      - run: node --check static/app.js && node tests/client-smoke.cjs
+      - run: python3 tests/schema.py
       - run: docker build -t profet:test .

@@ -21,7 +21,17 @@ use url::Url;
 use uuid::Uuid;
 
 #[derive(Clone)]
-struct App { db: SqlitePool, cfg: Arc<Config>, http: reqwest::Client }
+struct App {
+    db: SqlitePool, cfg: Arc<Config>, http: reqwest::Client,
+    #[cfg(test)] test_time: Option<Arc<std::sync::atomic::AtomicI64>>,
+}
+impl App {
+    fn now(&self)->i64 {
+        #[cfg(test)]
+        if let Some(t)=&self.test_time {return t.load(std::sync::atomic::Ordering::SeqCst)}
+        now()
+    }
+}
 struct Config { base: String, origin: String, google_id: String, google_secret: String, secure: bool, demo: bool }
 impl Config {
     fn load() -> Result<Self,Box<dyn std::error::Error>> {
@@ -61,7 +71,7 @@ fn check_origin(app:&App,h:&HeaderMap)->ResultApi<()> {
 struct User { id:i64, name:String, email:String, reminders:bool }
 async fn user(app:&App,h:&HeaderMap)->ResultApi<User>{
     let raw=cookie(h,"profet_session").ok_or_else(unauth)?;
-    sqlx::query_as::<_,User>("SELECT u.id,u.name,u.email,u.reminders FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.token_hash=? AND s.expires_at>?").bind(hash(&raw)).bind(now()).fetch_optional(&app.db).await?.ok_or_else(unauth)
+    sqlx::query_as::<_,User>("SELECT u.id,u.name,u.email,u.reminders FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.token_hash=? AND s.expires_at>?").bind(hash(&raw)).bind(app.now()).fetch_optional(&app.db).await?.ok_or_else(unauth)
 }
 async fn write_user(app:&App,h:&HeaderMap)->ResultApi<User>{check_origin(app,h)?;user(app,h).await}
 async fn role(app:&App,g:i64,u:i64)->ResultApi<String>{
@@ -73,16 +83,16 @@ async fn admin(app:&App,g:i64,u:i64)->ResultApi<()> {
 fn bounded(s:&str,max:usize,label:&str)->ResultApi<String>{
     let s=s.trim(); if s.is_empty()||s.chars().count()>max {return Err(bad(&format!("{label} må ha 1–{max} tegn.")))} Ok(s.to_owned())
 }
-fn year_valid(y:i32)->ResultApi<()> {
-    let current=Utc::now().with_timezone(&Oslo).year();
-    if y<2027||y<current||y>current+2||phase(y,now())!=Phase::Proposals {return Err(bad("Velg et kommende år med åpen forslagsrunde."))} Ok(())
+fn year_valid(app:&App,y:i32)->ResultApi<()> {
+    let current=chrono::DateTime::<Utc>::from_timestamp(app.now(),0).unwrap().with_timezone(&Oslo).year();
+    if y<2027||y<current||y>current+2||phase(y,app.now())!=Phase::Proposals {return Err(bad("Velg et kommende år med åpen forslagsrunde."))} Ok(())
 }
 
 async fn login(State(app):State<App>)->ResultApi<Response>{
     if !app.cfg.google(){return Err(bad("Google-innlogging er ikke konfigurert."))}
     let state=token(); let verifier=token();
-    sqlx::query("DELETE FROM oauth_flows WHERE expires_at<=?").bind(now()).execute(&app.db).await?;
-    sqlx::query("INSERT INTO oauth_flows(state_hash,verifier,expires_at) VALUES(?,?,?)").bind(hash(&state)).bind(&verifier).bind(now()+600).execute(&app.db).await?;
+    sqlx::query("DELETE FROM oauth_flows WHERE expires_at<=?").bind(app.now()).execute(&app.db).await?;
+    sqlx::query("INSERT INTO oauth_flows(state_hash,verifier,expires_at) VALUES(?,?,?)").bind(hash(&state)).bind(&verifier).bind(app.now()+600).execute(&app.db).await?;
     let mut url=Url::parse("https://accounts.google.com/o/oauth2/v2/auth").unwrap();
     url.query_pairs_mut().append_pair("client_id",&app.cfg.google_id).append_pair("redirect_uri",&format!("{}/auth/google/callback",app.cfg.base)).append_pair("response_type","code").append_pair("scope","openid email profile").append_pair("state",&state).append_pair("code_challenge",&hash(&verifier)).append_pair("code_challenge_method","S256");
     let mut res=Redirect::to(url.as_str()).into_response();
@@ -99,7 +109,7 @@ async fn callback(State(app):State<App>,h:HeaderMap,Query(q):Query<Callback>)->R
     if q.error.is_some(){return Ok(Redirect::to("/?login=cancelled").into_response())}
     let (state,code)=match(q.state,q.code){(Some(s),Some(c))=>(s,c),_=>return Err(bad("Innloggingen mangler kode."))};
     if cookie(&h,"profet_oauth").as_deref()!=Some(state.as_str()) {return Err(forbidden("Innloggingen er utløpt eller ugyldig."))}
-    let verifier:Option<String>=sqlx::query_scalar("DELETE FROM oauth_flows WHERE state_hash=? AND expires_at>? RETURNING verifier").bind(hash(&state)).bind(now()).fetch_optional(&app.db).await?;
+    let verifier:Option<String>=sqlx::query_scalar("DELETE FROM oauth_flows WHERE state_hash=? AND expires_at>? RETURNING verifier").bind(hash(&state)).bind(app.now()).fetch_optional(&app.db).await?;
     let verifier=verifier.ok_or_else(||forbidden("Innloggingen er utløpt. Prøv på nytt."))?;
     let access:Access=app.http.post("https://oauth2.googleapis.com/token").form(&[("code",code),("client_id",app.cfg.google_id.clone()),("client_secret",app.cfg.google_secret.clone()),("redirect_uri",format!("{}/auth/google/callback",app.cfg.base)),("grant_type","authorization_code".into()),("code_verifier",verifier)]).send().await.map_err(|_|auth_error())?.error_for_status().map_err(|_|auth_error())?.json().await.map_err(|_|auth_error())?;
     let profile:Profile=app.http.get("https://openidconnect.googleapis.com/v1/userinfo").bearer_auth(access.access_token).send().await.map_err(|_|auth_error())?.error_for_status().map_err(|_|auth_error())?.json().await.map_err(|_|auth_error())?;
@@ -109,12 +119,12 @@ async fn callback(State(app):State<App>,h:HeaderMap,Query(q):Query<Callback>)->R
     session(&app,&h,id).await
 }
 async fn upsert_user(app:&App,provider:&str,sub:&str,email:&str,name:&str)->ResultApi<i64>{
-    Ok(sqlx::query_scalar("INSERT INTO users(provider,subject,email,name,created_at) VALUES(?,?,?,?,?) ON CONFLICT(provider,subject) DO UPDATE SET email=excluded.email,name=excluded.name RETURNING id").bind(provider).bind(sub).bind(email).bind(name).bind(now()).fetch_one(&app.db).await?)
+    Ok(sqlx::query_scalar("INSERT INTO users(provider,subject,email,name,created_at) VALUES(?,?,?,?,?) ON CONFLICT(provider,subject) DO UPDATE SET email=excluded.email,name=excluded.name RETURNING id").bind(provider).bind(sub).bind(email).bind(name).bind(app.now()).fetch_one(&app.db).await?)
 }
 async fn session(app:&App,h:&HeaderMap,id:i64)->ResultApi<Response>{
     if let Some(old)=cookie(h,"profet_session"){sqlx::query("DELETE FROM sessions WHERE token_hash=?").bind(hash(&old)).execute(&app.db).await?;}
     let raw=token(); let age=90*86400;
-    sqlx::query("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)").bind(hash(&raw)).bind(id).bind(now()+age).execute(&app.db).await?;
+    sqlx::query("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)").bind(hash(&raw)).bind(id).bind(app.now()+age).execute(&app.db).await?;
     let mut res=Redirect::to("/").into_response();
     res.headers_mut().append(header::SET_COOKIE,set_cookie(&app.cfg,"profet_session",&raw,age));
     res.headers_mut().append(header::SET_COOKIE,set_cookie(&app.cfg,"profet_oauth","",0)); Ok(res)
@@ -135,7 +145,7 @@ async fn logout(State(app):State<App>,h:HeaderMap)->ResultApi<Response>{
     res.headers_mut().append(header::SET_COOKIE,set_cookie(&app.cfg,"profet_session","",0)); Ok(res)
 }
 async fn config(State(app):State<App>)->Json<Value>{
-    Json(json!({"google":app.cfg.google(),"demo":app.cfg.demo,"year":(Utc::now().with_timezone(&Oslo).year()+1).max(2027)}))
+    Json(json!({"google":app.cfg.google(),"demo":app.cfg.demo,"year":(chrono::DateTime::<Utc>::from_timestamp(app.now(),0).unwrap().with_timezone(&Oslo).year()+1).max(2027)}))
 }
 
 #[derive(Serialize,FromRow)]
@@ -174,7 +184,7 @@ async fn dashboard(State(app):State<App>,h:HeaderMap)->ResultApi<Json<Value>>{
         let seasons=sqlx::query_as::<_,Season>("SELECT id,year,group_id FROM seasons WHERE group_id=? ORDER BY year DESC").bind(g.id).fetch_all(&app.db).await?;
         let mut sout=vec![];
         for s in seasons {
-            let p=phase(s.year,now());
+            let p=phase(s.year,app.now());
             let mut questions=sqlx::query_as::<_,Question>("SELECT q.id,q.season_id,q.body,q.criteria,q.kind,q.options,q.tolerance,q.status,q.author_id,au.name AS author,q.judge_id,ju.name AS judge,q.outcome,q.evidence,a.value AS answer FROM questions q JOIN users au ON au.id=q.author_id JOIN users ju ON ju.id=q.judge_id LEFT JOIN answers a ON a.question_id=q.id AND a.user_id=? WHERE q.season_id=? ORDER BY q.id").bind(u.id).bind(s.id).fetch_all(&app.db).await?;
             let results=if p==Phase::Results {leaderboard(&app,&members,&questions,s.id).await?}else{Value::Null};
             for q in &mut questions {
@@ -185,15 +195,15 @@ async fn dashboard(State(app):State<App>,h:HeaderMap)->ResultApi<Json<Value>>{
         }
         output.push(json!({"id":g.id,"name":g.name,"role":g.role,"members":members,"seasons":sout}));
     }
-    Ok(Json(json!({"me":u,"groups":output,"now":now()})))
+    Ok(Json(json!({"me":u,"groups":output,"now":app.now()})))
 }
 #[derive(Deserialize)]
 struct CreateGroup {name:String,year:i32}
 async fn create_group(State(app):State<App>,h:HeaderMap,Json(d):Json<CreateGroup>)->ResultApi<Json<Value>>{
-    let u=write_user(&app,&h).await?; year_valid(d.year)?;
+    let u=write_user(&app,&h).await?; year_valid(&app,d.year)?;
     let name=bounded(&d.name,80,"Gruppenavn")?;
     let mut tx=app.db.begin().await?;
-    let id:i64=sqlx::query_scalar("INSERT INTO groups(name,created_at) VALUES(?,?) RETURNING id").bind(name).bind(now()).fetch_one(&mut *tx).await?;
+    let id:i64=sqlx::query_scalar("INSERT INTO groups(name,created_at) VALUES(?,?) RETURNING id").bind(name).bind(app.now()).fetch_one(&mut *tx).await?;
     sqlx::query("INSERT INTO memberships(group_id,user_id,role) VALUES(?,?,'admin')").bind(id).bind(u.id).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO seasons(group_id,year) VALUES(?,?)").bind(id).bind(d.year).execute(&mut *tx).await?;
     tx.commit().await?; Ok(Json(json!({"id":id})))
@@ -201,7 +211,7 @@ async fn create_group(State(app):State<App>,h:HeaderMap,Json(d):Json<CreateGroup
 #[derive(Deserialize)]
 struct Year {year:i32}
 async fn create_season(State(app):State<App>,h:HeaderMap,Path(g):Path<i64>,Json(d):Json<Year>)->ResultApi<Json<Value>>{
-    let u=write_user(&app,&h).await?; admin(&app,g,u.id).await?; year_valid(d.year)?;
+    let u=write_user(&app,&h).await?; admin(&app,g,u.id).await?; year_valid(&app,d.year)?;
     let result=sqlx::query("INSERT INTO seasons(group_id,year) VALUES(?,?) ON CONFLICT(group_id,year) DO NOTHING").bind(g).bind(d.year).execute(&app.db).await?;
     if result.rows_affected()==0{return Err(bad("Gruppen har allerede denne årgangen."))}
     Ok(Json(json!({"ok":true})))
@@ -209,14 +219,14 @@ async fn create_season(State(app):State<App>,h:HeaderMap,Path(g):Path<i64>,Json(
 async fn invite(State(app):State<App>,h:HeaderMap,Path(g):Path<i64>)->ResultApi<Json<Value>>{
     let u=write_user(&app,&h).await?; admin(&app,g,u.id).await?;
     let raw=token();
-    sqlx::query("INSERT INTO invites(token_hash,group_id,expires_at) VALUES(?,?,?)").bind(hash(&raw)).bind(g).bind(now()+30*86400).execute(&app.db).await?;
+    sqlx::query("INSERT INTO invites(token_hash,group_id,expires_at) VALUES(?,?,?)").bind(hash(&raw)).bind(g).bind(app.now()+30*86400).execute(&app.db).await?;
     Ok(Json(json!({"url":format!("{}/?invite={raw}",app.cfg.base)})))
 }
 #[derive(Deserialize)]
 struct Join {token:String}
 async fn join(State(app):State<App>,h:HeaderMap,Json(d):Json<Join>)->ResultApi<Json<Value>>{
     let u=write_user(&app,&h).await?;
-    let g:Option<i64>=sqlx::query_scalar("SELECT group_id FROM invites WHERE token_hash=? AND expires_at>?").bind(hash(&d.token)).bind(now()).fetch_optional(&app.db).await?;
+    let g:Option<i64>=sqlx::query_scalar("SELECT group_id FROM invites WHERE token_hash=? AND expires_at>?").bind(hash(&d.token)).bind(app.now()).fetch_optional(&app.db).await?;
     let g=g.ok_or_else(||bad("Invitasjonen er ugyldig eller utløpt."))?;
     sqlx::query("INSERT INTO memberships(group_id,user_id,role) VALUES(?,?,'member') ON CONFLICT(group_id,user_id) DO NOTHING").bind(g).bind(u.id).execute(&app.db).await?;
     Ok(Json(json!({"id":g})))
@@ -228,7 +238,7 @@ async fn season(app:&App,id:i64)->ResultApi<Season>{
 struct Proposal {body:String,criteria:String,kind:String,options:Vec<String>,tolerance:f64,judge_id:i64}
 async fn propose(State(app):State<App>,h:HeaderMap,Path(s):Path<i64>,Json(d):Json<Proposal>)->ResultApi<Json<Value>>{
     let u=write_user(&app,&h).await?; let s=season(&app,s).await?; role(&app,s.group_id,u.id).await?;
-    if phase(s.year,now())!=Phase::Proposals{return Err(bad("Forslagsrunden er avsluttet."))}
+    if phase(s.year,app.now())!=Phase::Proposals{return Err(bad("Forslagsrunden er avsluttet."))}
     role(&app,s.group_id,d.judge_id).await?;
     let body=bounded(&d.body,250,"Spørsmålet")?; let criteria=bounded(&d.criteria,500,"Fasitkriterier")?;
     let mut options=vec![];
@@ -239,7 +249,7 @@ async fn propose(State(app):State<App>,h:HeaderMap,Path(s):Path<i64>,Json(d):Jso
         }, _=>return Err(bad("Ukjent spørsmålstype."))
     }
     if !d.tolerance.is_finite()||d.tolerance<0.||(!matches!(d.kind.as_str(),"number")&&d.tolerance!=0.){return Err(bad("Ugyldig toleranse."))}
-    let inserted=sqlx::query("INSERT INTO questions(season_id,author_id,judge_id,body,criteria,kind,options,tolerance,created_at) SELECT ?,?,?,?,?,?,?,?,? WHERE ? < ?").bind(s.id).bind(u.id).bind(d.judge_id).bind(body).bind(criteria).bind(d.kind).bind(json!(options).to_string()).bind(d.tolerance).bind(now()).bind(now()).bind(bounds(s.year).0).execute(&app.db).await?;
+    let inserted=sqlx::query("INSERT INTO questions(season_id,author_id,judge_id,body,criteria,kind,options,tolerance,created_at) SELECT ?,?,?,?,?,?,?,?,? WHERE ? < ?").bind(s.id).bind(u.id).bind(d.judge_id).bind(body).bind(criteria).bind(d.kind).bind(json!(options).to_string()).bind(d.tolerance).bind(app.now()).bind(app.now()).bind(bounds(s.year).0).execute(&app.db).await?;
     if inserted.rows_affected()==0{return Err(bad("Forslagsrunden er avsluttet."))}
     Ok(Json(json!({"ok":true})))
 }
@@ -252,9 +262,9 @@ async fn question(app:&App,id:i64)->ResultApi<QuestionAccess>{
 struct Review {status:String}
 async fn review(State(app):State<App>,h:HeaderMap,Path(q):Path<i64>,Json(d):Json<Review>)->ResultApi<Json<Value>>{
     let u=write_user(&app,&h).await?;let a=question(&app,q).await?;admin(&app,a.group_id,u.id).await?;
-    if phase(a.year,now())!=Phase::Proposals{return Err(bad("Forslagsrunden er avsluttet."))}
+    if phase(a.year,app.now())!=Phase::Proposals{return Err(bad("Forslagsrunden er avsluttet."))}
     if !matches!(d.status.as_str(),"approved"|"rejected"){return Err(bad("Ugyldig status."))}
-    let n=sqlx::query("UPDATE questions SET status=? WHERE id=? AND ? < ?").bind(d.status).bind(q).bind(now()).bind(bounds(a.year).0).execute(&app.db).await?.rows_affected();
+    let n=sqlx::query("UPDATE questions SET status=? WHERE id=? AND ? < ?").bind(d.status).bind(q).bind(app.now()).bind(bounds(a.year).0).execute(&app.db).await?.rows_affected();
     if n==0{return Err(bad("Forslagsrunden er avsluttet."))}
     Ok(Json(json!({"ok":true})))
 }
@@ -268,11 +278,11 @@ async fn submit(State(app):State<App>,h:HeaderMap,Json(d):Json<Submit>)->ResultA
     let mut tx=app.db.begin().await?;
     for ans in d.answers {
         let a=sqlx::query_as::<_,QuestionAccess>("SELECT s.group_id,s.year,q.judge_id,q.status,q.kind,q.options FROM questions q JOIN seasons s ON s.id=q.season_id JOIN memberships m ON m.group_id=s.group_id WHERE q.id=? AND m.user_id=?").bind(ans.question_id).bind(u.id).fetch_optional(&mut *tx).await?.ok_or_else(missing)?;
-        if phase(a.year,now())!=Phase::Answers||a.status!="approved"{return Err(bad("Dette spørsmålet er ikke åpent for svar."))}
+        if phase(a.year,app.now())!=Phase::Answers||a.status!="approved"{return Err(bad("Dette spørsmålet er ikke åpent for svar."))}
         let opts:Vec<String>=serde_json::from_str(&a.options).unwrap_or_default();
         let value=ans.value.trim();
         if !domain::valid_answer(&a.kind,&opts,value){return Err(bad("Et av svarene er ugyldig eller tomt."))}
-        let (open,lock,_,_)=bounds(a.year); let n=now();
+        let (open,lock,_,_)=bounds(a.year); let n=app.now();
         let result=sqlx::query("INSERT INTO answers(question_id,user_id,value,updated_at) SELECT ?,?,?,? WHERE ? >= ? AND ? < ? ON CONFLICT(question_id,user_id) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at").bind(ans.question_id).bind(u.id).bind(value).bind(n).bind(n).bind(open).bind(n).bind(lock).execute(&mut *tx).await?;
         if result.rows_affected()==0{return Err(bad("Svarfristen er utløpt."))}
     }
@@ -283,11 +293,11 @@ struct Judge {outcome:String,evidence:String}
 async fn judge(State(app):State<App>,h:HeaderMap,Path(q):Path<i64>,Json(d):Json<Judge>)->ResultApi<Json<Value>>{
     let u=write_user(&app,&h).await?;let a=question(&app,q).await?;role(&app,a.group_id,u.id).await?;
     if a.judge_id!=u.id{return Err(forbidden("Bare den utpekte dommeren kan registrere fasit."))}
-    if !matches!(phase(a.year,now()),Phase::Judging|Phase::Results)||a.status!="approved"{return Err(bad("Spørsmålet er ikke åpent for bedømming."))}
+    if !matches!(phase(a.year,app.now()),Phase::Judging|Phase::Results)||a.status!="approved"{return Err(bad("Spørsmålet er ikke åpent for bedømming."))}
     let outcome=bounded(&d.outcome,1000,"Fasit")?; let evidence=bounded(&d.evidence,1500,"Begrunnelse / kilde")?;
     let opts:Vec<String>=serde_json::from_str(&a.options).unwrap_or_default();
     if !domain::valid_outcome(&a.kind,&opts,&outcome){return Err(bad("Ugyldig fasit."))}
-    let (_,_,start,end)=bounds(a.year);let n=now();
+    let (_,_,start,end)=bounds(a.year);let n=app.now();
     let result=sqlx::query("UPDATE questions SET outcome=?,evidence=?,judged_at=? WHERE id=? AND ? >= ? AND (? < ? OR outcome IS NULL)").bind(outcome).bind(evidence).bind(n).bind(q).bind(n).bind(start).bind(n).bind(end).execute(&app.db).await?;
     if result.rows_affected()==0{return Err(bad("Publisert fasit kan ikke endres."))}
     Ok(Json(json!({"ok":true})))
@@ -318,7 +328,7 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
     let options=SqliteConnectOptions::from_str(&db_url)?.create_if_missing(true).foreign_keys(true).journal_mode(SqliteJournalMode::Wal).busy_timeout(std::time::Duration::from_secs(10));
     let db=SqlitePoolOptions::new().max_connections(5).connect_with(options).await?;
     sqlx::migrate!().run(&db).await?;
-    let app=App{db,cfg,http:reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).build()?};
+    let app=App{db,cfg,http:reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).build()?,#[cfg(test)] test_time:None};
     mail::launch(app.clone());
     let router=Router::new().route("/",get(index)).route("/style.css",get(css)).route("/app.js",get(js)).route("/health",get(health))
         .route("/auth/google",get(login)).route("/auth/google/callback",get(callback))
@@ -332,4 +342,72 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
     let listener=tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await?;
     tracing::info!("Årets profet is running on port {port}");
     axum::serve(listener,router).await?;Ok(())
+}
+
+#[cfg(test)]
+mod api_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicI64,Ordering};
+
+    async fn fixture()->(App,Arc<AtomicI64>,HeaderMap,HeaderMap){
+        let t=Arc::new(AtomicI64::new(bounds(2027).0-86400));
+        let db=SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!().run(&db).await.unwrap();
+        let cfg=Arc::new(Config{base:"http://localhost:8080".into(),origin:"http://localhost:8080".into(),google_id:String::new(),google_secret:String::new(),secure:false,demo:true});
+        let app=App{db,cfg,http:reqwest::Client::new(),test_time:Some(t.clone())};
+        let mut headers=vec![];
+        for (sub,name) in [("1","A"),("2","B")] {
+            let id=upsert_user(&app,"demo",sub,&format!("{sub}@example.invalid"),name).await.unwrap();
+            sqlx::query("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)").bind(hash(sub)).bind(id).bind(bounds(2027).3+86400).execute(&app.db).await.unwrap();
+            let mut h=HeaderMap::new();
+            h.insert(header::ORIGIN,HeaderValue::from_static("http://localhost:8080"));
+            h.insert(header::COOKIE,HeaderValue::from_str(&format!("profet_session={sub}")).unwrap());
+            headers.push(h);
+        }
+        (app,t,headers.remove(0),headers.remove(0))
+    }
+
+    #[tokio::test]
+    async fn combined_answers_group_isolation_and_deadlines(){
+        let (app,t,a,b)=fixture().await;
+        for name in ["Familie","Venner"] {
+            create_group(State(app.clone()),a.clone(),Json(CreateGroup{name:name.into(),year:2027})).await.unwrap();
+        }
+        assert!(dashboard(State(app.clone()),b.clone()).await.unwrap().0["groups"].as_array().unwrap().is_empty());
+        assert!(invite(State(app.clone()),b.clone(),Path(1)).await.is_err());
+        let url=invite(State(app.clone()),a.clone(),Path(1)).await.unwrap().0["url"].as_str().unwrap().to_owned();
+        join(State(app.clone()),b.clone(),Json(Join{token:url.split('=').next_back().unwrap().into()})).await.unwrap();
+        let proposal=|| Proposal{body:"Vil det skje?".into(),criteria:"Offisiell kilde.".into(),kind:"yesno".into(),options:vec![],tolerance:0.,judge_id:1};
+        assert!(propose(State(app.clone()),b.clone(),Path(2),Json(proposal())).await.is_err());
+        for s in [1,2] {
+            propose(State(app.clone()),a.clone(),Path(s),Json(proposal())).await.unwrap();
+            review(State(app.clone()),a.clone(),Path(s),Json(Review{status:"approved".into()})).await.unwrap();
+        }
+        let (open,lock,judging,reveal)=bounds(2027);
+        let two=|| Submit{answers:vec![Answer{question_id:1,value:"Ja".into()},Answer{question_id:2,value:"Nei".into()}]};
+        assert!(submit(State(app.clone()),a.clone(),Json(two())).await.is_err());
+        t.store(open,Ordering::SeqCst);
+        assert!(submit(State(app.clone()),b.clone(),Json(two())).await.is_err());
+        let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM answers").fetch_one(&app.db).await.unwrap();
+        assert_eq!(count,0,"failed multi-group package must roll back");
+        submit(State(app.clone()),a.clone(),Json(two())).await.unwrap();
+        let data=dashboard(State(app.clone()),a.clone()).await.unwrap().0;
+        assert_eq!(data["groups"].as_array().unwrap().len(),2);
+        assert_eq!(data["groups"][0]["seasons"][0]["questions"][0]["answer"],"Ja");
+        let other=dashboard(State(app.clone()),b.clone()).await.unwrap().0;
+        assert!(other["groups"][0]["seasons"][0]["questions"][0]["answer"].is_null());
+        t.store(lock,Ordering::SeqCst);
+        assert!(submit(State(app.clone()),a.clone(),Json(two())).await.is_err());
+        t.store(judging,Ordering::SeqCst);
+        let verdict=|| Judge{outcome:"Ja".into(),evidence:"Offisiell kilde.".into()};
+        assert!(judge(State(app.clone()),b.clone(),Path(1),Json(verdict())).await.is_err());
+        judge(State(app.clone()),a.clone(),Path(1),Json(verdict())).await.unwrap();
+        let before=dashboard(State(app.clone()),b.clone()).await.unwrap().0;
+        assert!(before["groups"][0]["seasons"][0]["questions"][0]["outcome"].is_null());
+        t.store(reveal,Ordering::SeqCst);
+        let results=dashboard(State(app.clone()),a.clone()).await.unwrap().0;
+        assert_eq!(results["groups"][0]["seasons"][0]["results"]["rows"][0]["points"],1);
+        assert!(judge(State(app.clone()),a.clone(),Path(1),Json(verdict())).await.is_err(),"published outcome must be immutable");
+        judge(State(app.clone()),a.clone(),Path(2),Json(verdict())).await.unwrap();
+    }
 }

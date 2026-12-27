@@ -65,6 +65,8 @@ Spørsmålstyper: ja/nei, flervalg, tall (valgfri forhåndsbestemt toleranse), f
 
 ```sh
 cargo test
+node tests/client-smoke.cjs
+python3 tests/schema.py
 docker build -t aaretsprofet:local .
 ```
 
@@ -74,4 +76,4 @@ docker build -t aaretsprofet:local .
 - Gruppeadministrasjon (overføring av adminrolle, fjerne medlemmer, tilbakekalle invitasjoner og bytte dommer med logg).
 - Personvernside med dataeksport, sletting og oppbevaringsregler.
 - E-postinvitasjoner, påminnelse før forslag stenger, og formell publisering av samlet resultat når alle fasiter er klare.
-- Nettleser-/API-integrasjonstester med raskt simulerte årsfaser; test produksjons-OAuth og SMTP før invitasjoner sendes. Rate limiting og overvåking på reverse proxy.
+- Visuelle nettlesertester; test produksjons-OAuth og SMTP før invitasjoner sendes. Rust-integrasjonstesten simulerer årsfaser og flergruppeinnsending. Rate limiting og overvåking på reverse proxy.
