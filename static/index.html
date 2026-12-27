@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="nb">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#151a2b">
+  <meta name="description" content="Spå året med venner, familie og kolleger. Hvem blir årets profet?">
+  <title>Årets profet</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <button class="brand" id="brand" type="button"><span class="brandmark" aria-hidden="true">✳</span><span>Årets <strong>profet</strong></span></button>
+    <div id="header-right"></div>
+  </header>
+  <main id="app" aria-live="polite"><div class="loading">Ser inn i fremtiden …</div></main>
+  <nav id="nav" class="bottom-nav" aria-label="Hovedmeny" hidden></nav>
+  <dialog id="dialog"><div id="dialog-content"></div></dialog>
+  <div id="toast" role="status" hidden></div>
+  <noscript>Denne appen trenger JavaScript for å fungere.</noscript>
+</body>
+</html>
