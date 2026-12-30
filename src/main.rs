@@ -9,9 +9,9 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use chrono::{Datelike, Utc};
+use chrono::{Datelike, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Europe::Oslo;
-use domain::{bounds, now, phase, Phase};
+use domain::{bounds, default_schedule, now, Phase, Schedule};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -85,7 +85,27 @@ fn bounded(s:&str,max:usize,label:&str)->ResultApi<String>{
 }
 fn year_valid(app:&App,y:i32)->ResultApi<()> {
     let current=chrono::DateTime::<Utc>::from_timestamp(app.now(),0).unwrap().with_timezone(&Oslo).year();
-    if y<2027||y<current||y>current+2||phase(y,app.now())!=Phase::Proposals {return Err(bad("Velg et kommende år med åpen forslagsrunde."))} Ok(())
+    if y<2027||y<current||y>current+2||y>2100 {return Err(bad("Velg inneværende eller et kommende år."))}
+    Ok(())
+}
+#[derive(Deserialize)]
+struct ScheduleInput {proposal_close:String,answer_open:String,answer_close:String}
+fn parse_local(value:&str)->ResultApi<i64>{
+    let local=NaiveDateTime::parse_from_str(value,"%Y-%m-%dT%H:%M").map_err(|_|bad("Velg gyldig dato og klokkeslett."))?;
+    Oslo.from_local_datetime(&local).single().map(|t|t.timestamp()).ok_or_else(||bad("Klokkeslettet er tvetydig eller finnes ikke i norsk tid. Velg et annet tidspunkt."))
+}
+fn schedule_from_input(year:i32,input:Option<ScheduleInput>)->ResultApi<Schedule>{
+    let schedule=if let Some(d)=input {
+        Schedule{proposal_close:parse_local(&d.proposal_close)?,answer_open:parse_local(&d.answer_open)?,answer_close:parse_local(&d.answer_close)?}
+    }else{default_schedule(year)};
+    if !schedule.valid(year) {return Err(bad("Forslagsfristen kan ikke være etter svarfristen. Svar må åpne før de låses, senest før bedømmingen 29. desember."))}
+    Ok(schedule)
+}
+fn new_schedule(app:&App,year:i32,input:Option<ScheduleInput>)->ResultApi<Schedule>{
+    year_valid(app,year)?;
+    let schedule=schedule_from_input(year,input)?;
+    if !schedule.proposals_open(app.now()){return Err(bad("Velg en forslagsfrist og svarfrist i fremtiden."))}
+    Ok(schedule)
 }
 
 async fn login(State(app):State<App>)->ResultApi<Response>{
@@ -145,7 +165,10 @@ async fn logout(State(app):State<App>,h:HeaderMap)->ResultApi<Response>{
     res.headers_mut().append(header::SET_COOKIE,set_cookie(&app.cfg,"profet_session","",0)); Ok(res)
 }
 async fn config(State(app):State<App>)->Json<Value>{
-    Json(json!({"google":app.cfg.google(),"demo":app.cfg.demo,"year":(chrono::DateTime::<Utc>::from_timestamp(app.now(),0).unwrap().with_timezone(&Oslo).year()+1).max(2027)}))
+    let current=chrono::DateTime::<Utc>::from_timestamp(app.now(),0).unwrap().with_timezone(&Oslo).year();
+    let year=if current>=2027&&default_schedule(current).answer_close>app.now(){current}else{(current+1).max(2027)};
+    let defaults=(current.max(2027)..=(current+2).min(2100)).map(|y|json!({"year":y,"schedule":default_schedule(y)})).collect::<Vec<_>>();
+    Json(json!({"google":app.cfg.google(),"demo":app.cfg.demo,"year":year,"defaults":defaults}))
 }
 
 #[derive(Serialize,FromRow)]
@@ -153,7 +176,8 @@ struct Group {id:i64,name:String,role:String}
 #[derive(Serialize,FromRow)]
 struct Member {id:i64,name:String,role:String}
 #[derive(Serialize,FromRow)]
-struct Season {id:i64,year:i32,group_id:i64}
+struct Season {id:i64,year:i32,group_id:i64,proposal_close:Option<i64>,answer_open:Option<i64>,answer_close:Option<i64>}
+impl Season {fn schedule(&self)->Schedule {Schedule::from_overrides(self.year,self.proposal_close,self.answer_open,self.answer_close)}}
 #[derive(Serialize,FromRow)]
 struct Question {
     id:i64, season_id:i64, body:String, criteria:String, kind:String, options:String, tolerance:f64,
@@ -181,38 +205,39 @@ async fn dashboard(State(app):State<App>,h:HeaderMap)->ResultApi<Json<Value>>{
     let mut output=vec![];
     for g in groups {
         let members=sqlx::query_as::<_,Member>("SELECT u.id,u.name,m.role FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.group_id=? ORDER BY u.name").bind(g.id).fetch_all(&app.db).await?;
-        let seasons=sqlx::query_as::<_,Season>("SELECT id,year,group_id FROM seasons WHERE group_id=? ORDER BY year DESC").bind(g.id).fetch_all(&app.db).await?;
+        let seasons=sqlx::query_as::<_,Season>("SELECT id,year,group_id,proposal_close,answer_open,answer_close FROM seasons WHERE group_id=? ORDER BY year DESC").bind(g.id).fetch_all(&app.db).await?;
         let mut sout=vec![];
         for s in seasons {
-            let p=phase(s.year,app.now());
+            let schedule=s.schedule();
+            let p=schedule.phase(s.year,app.now());
             let mut questions=sqlx::query_as::<_,Question>("SELECT q.id,q.season_id,q.body,q.criteria,q.kind,q.options,q.tolerance,q.status,q.author_id,au.name AS author,q.judge_id,ju.name AS judge,q.outcome,q.evidence,a.value AS answer FROM questions q JOIN users au ON au.id=q.author_id JOIN users ju ON ju.id=q.judge_id LEFT JOIN answers a ON a.question_id=q.id AND a.user_id=? WHERE q.season_id=? ORDER BY q.id").bind(u.id).bind(s.id).fetch_all(&app.db).await?;
             let results=if p==Phase::Results {leaderboard(&app,&members,&questions,s.id).await?}else{Value::Null};
             for q in &mut questions {
                 if p!=Phase::Results && !(p==Phase::Judging&&q.judge_id==u.id){q.outcome=None;q.evidence=None;}
             }
-            let (open,lock,judging,reveal)=bounds(s.year);
-            sout.push(json!({"id":s.id,"year":s.year,"phase":p,"opens":open,"locks":lock,"judging":judging,"reveal":reveal,"questions":questions,"results":results}));
+            let (_,_,judging,reveal)=bounds(s.year);
+            sout.push(json!({"id":s.id,"year":s.year,"phase":p,"opens":schedule.answer_open,"locks":schedule.answer_close,"proposal_closes":schedule.proposal_close,"proposals_open":schedule.proposals_open(app.now()),"judging":judging,"reveal":reveal,"questions":questions,"results":results}));
         }
         output.push(json!({"id":g.id,"name":g.name,"role":g.role,"members":members,"seasons":sout}));
     }
     Ok(Json(json!({"me":u,"groups":output,"now":app.now()})))
 }
 #[derive(Deserialize)]
-struct CreateGroup {name:String,year:i32}
+struct CreateGroup {name:String,year:i32,schedule:Option<ScheduleInput>}
 async fn create_group(State(app):State<App>,h:HeaderMap,Json(d):Json<CreateGroup>)->ResultApi<Json<Value>>{
-    let u=write_user(&app,&h).await?; year_valid(&app,d.year)?;
+    let u=write_user(&app,&h).await?; let schedule=new_schedule(&app,d.year,d.schedule)?;
     let name=bounded(&d.name,80,"Gruppenavn")?;
     let mut tx=app.db.begin().await?;
     let id:i64=sqlx::query_scalar("INSERT INTO groups(name,created_at) VALUES(?,?) RETURNING id").bind(name).bind(app.now()).fetch_one(&mut *tx).await?;
     sqlx::query("INSERT INTO memberships(group_id,user_id,role) VALUES(?,?,'admin')").bind(id).bind(u.id).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO seasons(group_id,year) VALUES(?,?)").bind(id).bind(d.year).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO seasons(group_id,year,proposal_close,answer_open,answer_close) VALUES(?,?,?,?,?)").bind(id).bind(d.year).bind(schedule.proposal_close).bind(schedule.answer_open).bind(schedule.answer_close).execute(&mut *tx).await?;
     tx.commit().await?; Ok(Json(json!({"id":id})))
 }
 #[derive(Deserialize)]
-struct Year {year:i32}
+struct Year {year:i32,schedule:Option<ScheduleInput>}
 async fn create_season(State(app):State<App>,h:HeaderMap,Path(g):Path<i64>,Json(d):Json<Year>)->ResultApi<Json<Value>>{
-    let u=write_user(&app,&h).await?; admin(&app,g,u.id).await?; year_valid(&app,d.year)?;
-    let result=sqlx::query("INSERT INTO seasons(group_id,year) VALUES(?,?) ON CONFLICT(group_id,year) DO NOTHING").bind(g).bind(d.year).execute(&app.db).await?;
+    let u=write_user(&app,&h).await?; admin(&app,g,u.id).await?; let schedule=new_schedule(&app,d.year,d.schedule)?;
+    let result=sqlx::query("INSERT INTO seasons(group_id,year,proposal_close,answer_open,answer_close) VALUES(?,?,?,?,?) ON CONFLICT(group_id,year) DO NOTHING").bind(g).bind(d.year).bind(schedule.proposal_close).bind(schedule.answer_open).bind(schedule.answer_close).execute(&app.db).await?;
     if result.rows_affected()==0{return Err(bad("Gruppen har allerede denne årgangen."))}
     Ok(Json(json!({"ok":true})))
 }
@@ -232,13 +257,28 @@ async fn join(State(app):State<App>,h:HeaderMap,Json(d):Json<Join>)->ResultApi<J
     Ok(Json(json!({"id":g})))
 }
 async fn season(app:&App,id:i64)->ResultApi<Season>{
-    sqlx::query_as::<_,Season>("SELECT id,group_id,year FROM seasons WHERE id=?").bind(id).fetch_optional(&app.db).await?.ok_or_else(missing)
+    sqlx::query_as::<_,Season>("SELECT id,group_id,year,proposal_close,answer_open,answer_close FROM seasons WHERE id=?").bind(id).fetch_optional(&app.db).await?.ok_or_else(missing)
+}
+async fn set_schedule(State(app):State<App>,h:HeaderMap,Path(id):Path<i64>,Json(d):Json<ScheduleInput>)->ResultApi<Json<Value>>{
+    let u=write_user(&app,&h).await?;
+    let s=season(&app,id).await?; admin(&app,s.group_id,u.id).await?;
+    let previous=s.schedule();
+    let schedule=schedule_from_input(s.year,Some(d))?;
+    let now=app.now();
+    if now>=previous.answer_close {return Err(bad("Årgangen er forseglet. Fristene kan ikke endres."))}
+    if schedule.answer_close<=now {return Err(bad("Svarfristen må være i fremtiden."))}
+    if now>=previous.answer_open && schedule.answer_open!=previous.answer_open {return Err(bad("Svarrunden har åpnet. Åpningstidspunktet kan ikke endres."))}
+    let result=sqlx::query("UPDATE seasons SET proposal_close=?,answer_open=?,answer_close=? WHERE id=? AND proposal_close IS ? AND answer_open IS ? AND answer_close IS ? AND ? < ?")
+        .bind(schedule.proposal_close).bind(schedule.answer_open).bind(schedule.answer_close).bind(id)
+        .bind(s.proposal_close).bind(s.answer_open).bind(s.answer_close).bind(app.now()).bind(previous.answer_close).execute(&app.db).await?;
+    if result.rows_affected()==0 {return Err(bad("Fristene har endret seg. Last inn siden på nytt."))}
+    Ok(Json(json!({"ok":true})))
 }
 #[derive(Deserialize)]
 struct Proposal {body:String,criteria:String,kind:String,options:Vec<String>,tolerance:f64,judge_id:i64}
 async fn propose(State(app):State<App>,h:HeaderMap,Path(s):Path<i64>,Json(d):Json<Proposal>)->ResultApi<Json<Value>>{
     let u=write_user(&app,&h).await?; let s=season(&app,s).await?; role(&app,s.group_id,u.id).await?;
-    if phase(s.year,app.now())!=Phase::Proposals{return Err(bad("Forslagsrunden er avsluttet."))}
+    if !s.schedule().proposals_open(app.now()){return Err(bad("Forslagsrunden er avsluttet."))}
     role(&app,s.group_id,d.judge_id).await?;
     let body=bounded(&d.body,250,"Spørsmålet")?; let criteria=bounded(&d.criteria,500,"Fasitkriterier")?;
     let mut options=vec![];
@@ -249,23 +289,28 @@ async fn propose(State(app):State<App>,h:HeaderMap,Path(s):Path<i64>,Json(d):Jso
         }, _=>return Err(bad("Ukjent spørsmålstype."))
     }
     if !d.tolerance.is_finite()||d.tolerance<0.||(!matches!(d.kind.as_str(),"number")&&d.tolerance!=0.){return Err(bad("Ugyldig toleranse."))}
-    let inserted=sqlx::query("INSERT INTO questions(season_id,author_id,judge_id,body,criteria,kind,options,tolerance,created_at) SELECT ?,?,?,?,?,?,?,?,? WHERE ? < ?").bind(s.id).bind(u.id).bind(d.judge_id).bind(body).bind(criteria).bind(d.kind).bind(json!(options).to_string()).bind(d.tolerance).bind(app.now()).bind(app.now()).bind(bounds(s.year).0).execute(&app.db).await?;
+    let inserted=sqlx::query("INSERT INTO questions(season_id,author_id,judge_id,body,criteria,kind,options,tolerance,created_at) SELECT ?,?,?,?,?,?,?,?,? WHERE ? < COALESCE((SELECT proposal_close FROM seasons WHERE id=?),?)").bind(s.id).bind(u.id).bind(d.judge_id).bind(body).bind(criteria).bind(d.kind).bind(json!(options).to_string()).bind(d.tolerance).bind(app.now()).bind(app.now()).bind(s.id).bind(default_schedule(s.year).proposal_close).execute(&app.db).await?;
     if inserted.rows_affected()==0{return Err(bad("Forslagsrunden er avsluttet."))}
     Ok(Json(json!({"ok":true})))
 }
 #[derive(FromRow)]
-struct QuestionAccess {group_id:i64,year:i32,judge_id:i64,status:String,kind:String,options:String}
+struct QuestionAccess {group_id:i64,year:i32,judge_id:i64,status:String,kind:String,options:String,proposal_close:Option<i64>,answer_open:Option<i64>,answer_close:Option<i64>}
+impl QuestionAccess {fn schedule(&self)->Schedule {Schedule::from_overrides(self.year,self.proposal_close,self.answer_open,self.answer_close)}}
 async fn question(app:&App,id:i64)->ResultApi<QuestionAccess>{
-    sqlx::query_as::<_,QuestionAccess>("SELECT s.group_id,s.year,q.judge_id,q.status,q.kind,q.options FROM questions q JOIN seasons s ON s.id=q.season_id WHERE q.id=?").bind(id).fetch_optional(&app.db).await?.ok_or_else(missing)
+    sqlx::query_as::<_,QuestionAccess>("SELECT s.group_id,s.year,q.judge_id,q.status,q.kind,q.options,s.proposal_close,s.answer_open,s.answer_close FROM questions q JOIN seasons s ON s.id=q.season_id WHERE q.id=?").bind(id).fetch_optional(&app.db).await?.ok_or_else(missing)
 }
 #[derive(Deserialize)]
 struct Review {status:String}
 async fn review(State(app):State<App>,h:HeaderMap,Path(q):Path<i64>,Json(d):Json<Review>)->ResultApi<Json<Value>>{
     let u=write_user(&app,&h).await?;let a=question(&app,q).await?;admin(&app,a.group_id,u.id).await?;
-    if phase(a.year,app.now())!=Phase::Proposals{return Err(bad("Forslagsrunden er avsluttet."))}
+    if !a.schedule().proposals_open(app.now()){return Err(bad("Forslagsrunden er avsluttet."))}
     if !matches!(d.status.as_str(),"approved"|"rejected"){return Err(bad("Ugyldig status."))}
-    let n=sqlx::query("UPDATE questions SET status=? WHERE id=? AND ? < ?").bind(d.status).bind(q).bind(app.now()).bind(bounds(a.year).0).execute(&app.db).await?.rows_affected();
-    if n==0{return Err(bad("Forslagsrunden er avsluttet."))}
+    let now=app.now();
+    if a.status=="approved"&&d.status=="rejected"&&now>=a.schedule().answer_open{return Err(bad("Godkjente spørsmål kan ikke trekkes tilbake etter at svarrunden har åpnet."))}
+    let defaults=default_schedule(a.year);
+    let n=sqlx::query("UPDATE questions SET status=? WHERE id=? AND ? < COALESCE((SELECT proposal_close FROM seasons WHERE id=questions.season_id),?) AND (status!='approved' OR ?='approved' OR ? < COALESCE((SELECT answer_open FROM seasons WHERE id=questions.season_id),?))")
+        .bind(&d.status).bind(q).bind(now).bind(defaults.proposal_close).bind(&d.status).bind(now).bind(defaults.answer_open).execute(&app.db).await?.rows_affected();
+    if n==0{return Err(bad("Fristen er utløpt, eller spørsmålet er allerede låst."))}
     Ok(Json(json!({"ok":true})))
 }
 #[derive(Deserialize)]
@@ -277,12 +322,12 @@ async fn submit(State(app):State<App>,h:HeaderMap,Json(d):Json<Submit>)->ResultA
     if d.answers.is_empty()||d.answers.len()>500{return Err(bad("Velg 1–500 svar."))}
     let mut tx=app.db.begin().await?;
     for ans in d.answers {
-        let a=sqlx::query_as::<_,QuestionAccess>("SELECT s.group_id,s.year,q.judge_id,q.status,q.kind,q.options FROM questions q JOIN seasons s ON s.id=q.season_id JOIN memberships m ON m.group_id=s.group_id WHERE q.id=? AND m.user_id=?").bind(ans.question_id).bind(u.id).fetch_optional(&mut *tx).await?.ok_or_else(missing)?;
-        if phase(a.year,app.now())!=Phase::Answers||a.status!="approved"{return Err(bad("Dette spørsmålet er ikke åpent for svar."))}
+        let a=sqlx::query_as::<_,QuestionAccess>("SELECT s.group_id,s.year,q.judge_id,q.status,q.kind,q.options,s.proposal_close,s.answer_open,s.answer_close FROM questions q JOIN seasons s ON s.id=q.season_id JOIN memberships m ON m.group_id=s.group_id WHERE q.id=? AND m.user_id=?").bind(ans.question_id).bind(u.id).fetch_optional(&mut *tx).await?.ok_or_else(missing)?;
+        if a.schedule().phase(a.year,app.now())!=Phase::Answers||a.status!="approved"{return Err(bad("Dette spørsmålet er ikke åpent for svar."))}
         let opts:Vec<String>=serde_json::from_str(&a.options).unwrap_or_default();
         let value=ans.value.trim();
         if !domain::valid_answer(&a.kind,&opts,value){return Err(bad("Et av svarene er ugyldig eller tomt."))}
-        let (open,lock,_,_)=bounds(a.year); let n=app.now();
+        let schedule=a.schedule(); let (open,lock)=(schedule.answer_open,schedule.answer_close); let n=app.now();
         let result=sqlx::query("INSERT INTO answers(question_id,user_id,value,updated_at) SELECT ?,?,?,? WHERE ? >= ? AND ? < ? ON CONFLICT(question_id,user_id) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at").bind(ans.question_id).bind(u.id).bind(value).bind(n).bind(n).bind(open).bind(n).bind(lock).execute(&mut *tx).await?;
         if result.rows_affected()==0{return Err(bad("Svarfristen er utløpt."))}
     }
@@ -293,7 +338,7 @@ struct Judge {outcome:String,evidence:String}
 async fn judge(State(app):State<App>,h:HeaderMap,Path(q):Path<i64>,Json(d):Json<Judge>)->ResultApi<Json<Value>>{
     let u=write_user(&app,&h).await?;let a=question(&app,q).await?;role(&app,a.group_id,u.id).await?;
     if a.judge_id!=u.id{return Err(forbidden("Bare den utpekte dommeren kan registrere fasit."))}
-    if !matches!(phase(a.year,app.now()),Phase::Judging|Phase::Results)||a.status!="approved"{return Err(bad("Spørsmålet er ikke åpent for bedømming."))}
+    if !matches!(a.schedule().phase(a.year,app.now()),Phase::Judging|Phase::Results)||a.status!="approved"{return Err(bad("Spørsmålet er ikke åpent for bedømming."))}
     let outcome=bounded(&d.outcome,1000,"Fasit")?; let evidence=bounded(&d.evidence,1500,"Begrunnelse / kilde")?;
     let opts:Vec<String>=serde_json::from_str(&a.options).unwrap_or_default();
     if !domain::valid_outcome(&a.kind,&opts,&outcome){return Err(bad("Ugyldig fasit."))}
@@ -335,7 +380,7 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
         .route("/api/config",get(config)).route("/api/demo",post(demo)).route("/api/logout",post(logout))
         .route("/api/dashboard",get(dashboard)).route("/api/groups",post(create_group))
         .route("/api/groups/{id}/seasons",post(create_season)).route("/api/groups/{id}/invite",post(invite)).route("/api/join",post(join))
-        .route("/api/seasons/{id}/questions",post(propose)).route("/api/questions/{id}/review",post(review))
+        .route("/api/seasons/{id}/schedule",post(set_schedule)).route("/api/seasons/{id}/questions",post(propose)).route("/api/questions/{id}/review",post(review))
         .route("/api/answers",post(submit)).route("/api/questions/{id}/judge",post(judge)).route("/api/preferences",post(preferences))
         .layer(axum::extract::DefaultBodyLimit::max(512*1024)).layer(axum::middleware::from_fn(response_headers)).with_state(app);
     let port=env::var("PORT").unwrap_or_else(|_|"8080".into());
@@ -371,7 +416,7 @@ mod api_tests {
     async fn combined_answers_group_isolation_and_deadlines(){
         let (app,t,a,b)=fixture().await;
         for name in ["Familie","Venner"] {
-            create_group(State(app.clone()),a.clone(),Json(CreateGroup{name:name.into(),year:2027})).await.unwrap();
+            create_group(State(app.clone()),a.clone(),Json(CreateGroup{name:name.into(),year:2027,schedule:None})).await.unwrap();
         }
         assert!(dashboard(State(app.clone()),b.clone()).await.unwrap().0["groups"].as_array().unwrap().is_empty());
         assert!(invite(State(app.clone()),b.clone(),Path(1)).await.is_err());
@@ -410,4 +455,27 @@ mod api_tests {
         assert!(judge(State(app.clone()),a.clone(),Path(1),Json(verdict())).await.is_err(),"published outcome must be immutable");
         judge(State(app.clone()),a.clone(),Path(2),Json(verdict())).await.unwrap();
     }
+    #[tokio::test]
+    async fn january_launch_and_custom_deadlines(){
+        let (app,t,a,b)=fixture().await;
+        t.store(domain::oslo_midnight(2027,1,10),Ordering::SeqCst);
+        let output=create_group(State(app.clone()),a.clone(),Json(CreateGroup{name:"Nyttår".into(),year:2027,schedule:None})).await.unwrap().0;
+        assert_eq!(output["id"],1);
+        let p=Proposal{body:"Vil det skje?".into(),criteria:"Offisiell kilde.".into(),kind:"yesno".into(),options:vec![],tolerance:0.,judge_id:1};
+        propose(State(app.clone()),a.clone(),Path(1),Json(p)).await.unwrap();
+        review(State(app.clone()),a.clone(),Path(1),Json(Review{status:"approved".into()})).await.unwrap();
+        let custom=|| ScheduleInput{proposal_close:"2027-02-02T12:00".into(),answer_open:"2026-12-30T00:00".into(),answer_close:"2027-02-05T20:00".into()};
+        assert!(set_schedule(State(app.clone()),b.clone(),Path(1),Json(custom())).await.is_err());
+        set_schedule(State(app.clone()),a.clone(),Path(1),Json(custom())).await.unwrap();
+        t.store(domain::oslo_midnight(2027,2,3),Ordering::SeqCst);
+        let answer=|| Submit{answers:vec![Answer{question_id:1,value:"Ja".into()}]};
+        submit(State(app.clone()),a.clone(),Json(answer())).await.unwrap();
+        let data=dashboard(State(app.clone()),a.clone()).await.unwrap().0;
+        assert_eq!(data["groups"][0]["seasons"][0]["phase"],"answers");
+        assert_eq!(data["groups"][0]["seasons"][0]["proposals_open"],false);
+        t.store(parse_local("2027-02-05T20:00").unwrap(),Ordering::SeqCst);
+        assert!(submit(State(app.clone()),a.clone(),Json(answer())).await.is_err());
+        assert!(set_schedule(State(app.clone()),a.clone(),Path(1),Json(custom())).await.is_err());
+    }
+
 }
