@@ -45,7 +45,8 @@ E-postadresser hentes fra bekreftede Google-profiler. For å aktivere påminnels
 export BASE_URL=http://localhost:8080
 export DEMO_MODE=true
 cargo run
-# For Docker: sett BASE_URL=http://localhost:8083, HOST_PORT=8083\n# og DEMO_MODE=true i .env, deretter docker compose up --build.
+# For Docker: sett BASE_URL=http://localhost:8083, HOST_PORT=8083
+# og DEMO_MODE=true i .env, deretter docker compose up --build.
 ```
 
 Demo gir tre lokale testidentiteter. Ikke eksponer demo på et offentlig nettverk; den er kun tillatt med lokal BASE_URL. Normal drift bruker bare Google. Appen bruker serverens klokke og Europe/Oslo; test av andre faser gjøres i domenetestene.
