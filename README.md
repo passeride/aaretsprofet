@@ -11,7 +11,17 @@ docker compose up -d --build
 docker compose logs -f profet
 ```
 
-Appen lytter på `127.0.0.1:8080` på verten (kan endres med HOST_PORT). Bruk eksisterende HTTPS-reverse proxy mot porten. For containerbasert proxy må den i stedet ha tilgang til tjenesten på et delt Docker-nettverk. URL-en er `https://profet.langøy.com` (ASCII/IDNA: `https://profet.xn--langy-yua.com`). DNS og TLS må konfigureres på verten; Compose oppretter ikke disse.
+Appen lytter på `127.0.0.1:8083` på verten (containerens interne port er fortsatt 8080; vertsporten kan endres med HOST_PORT). Port 8083 er valgt for å unngå kollisjon med Julebord (8080), Mealie (8081) og Mealie MCP (8082). Bruk eksisterende HTTPS-reverse proxy mot porten. For containerbasert proxy må den i stedet ha tilgang til tjenesten på et delt Docker-nettverk. URL-en er `https://profet.langøy.com` (ASCII/IDNA: `https://profet.xn--langy-yua.com`). DNS og TLS må konfigureres på verten; Compose oppretter ikke disse.
+
+### Eksisterende installasjoner på skygut
+
+Dersom `.env` ble opprettet før standardporten ble endret, erstatt `HOST_PORT=8080` med `HOST_PORT=8083` i den lokale filen. Behold øvrige verdier. For en eksisterende Nginx-systemtjeneste kan du kjøre:
+
+```sh
+bash scripts/setup-proxy.sh
+```
+
+Skriptet bruker 8083 som standard og endrer ikke andre tjenesters proxyoppsett.
 
 SQLite ligger i det persistente Docker-volumet `profet-data`. Ta konsistente sikkerhetskopier av SQLite-databasen (bruk SQLite backup API eller stopp tjenesten før kopiering); ikke bare kopier en åpen databasefil. Kjør én app-instans per database.
 
@@ -35,7 +45,7 @@ E-postadresser hentes fra bekreftede Google-profiler. For å aktivere påminnels
 export BASE_URL=http://localhost:8080
 export DEMO_MODE=true
 cargo run
-# Eller samme verdier i .env og docker compose up --build
+# For Docker: sett BASE_URL=http://localhost:8083, HOST_PORT=8083\n# og DEMO_MODE=true i .env, deretter docker compose up --build.
 ```
 
 Demo gir tre lokale testidentiteter. Ikke eksponer demo på et offentlig nettverk; den er kun tillatt med lokal BASE_URL. Normal drift bruker bare Google. Appen bruker serverens klokke og Europe/Oslo; test av andre faser gjøres i domenetestene.
